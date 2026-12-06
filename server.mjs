@@ -187,7 +187,7 @@ async function refreshMemberCounts() {
     // Channel ki apni photo + title time-time pe refresh (auto-DP ke liye)
     try {
       const chat2 = await tg('getChat', { chat_id: chat });
-      const pf = chat2.photo?.big_file_id || chat2.photo?.small_file_id || '';
+      const pf = chat2.photo?.small_file_id || chat2.photo?.big_file_id || '';
       if (pf) c.photoFileId = pf;
       if (chat2.title) c.channelTitle = chat2.title;
     } catch (e) {}
@@ -206,7 +206,7 @@ async function verifyChannel(chan) {
     const m = await tg('getChatMember', { chat_id: chat.id, user_id: BOT.id });
     if (m.status !== 'administrator') return { ok: false, title: chat.title, error: 'Bot channel में Admin नहीं है' };
     if (!m.can_invite_users) return { ok: false, title: chat.title, error: 'Bot को "Invite via link" permission नहीं है' };
-    return { ok: true, title: chat.title, chatId: chat.id, photoFileId: chat.photo?.big_file_id || chat.photo?.small_file_id || '' };
+    return { ok: true, title: chat.title, chatId: chat.id, photoFileId: chat.photo?.small_file_id || chat.photo?.big_file_id || '' };
   } catch (e) { return { ok: false, title: '', error: e.message }; }
 }
 async function inviteLinkFor(v, client) {
@@ -234,17 +234,20 @@ async function onJoinRequest(req) {
   const S = settings();
   const u = req.from;
   const usr = { id: u.id, username: u.username, name: [u.first_name, u.last_name].filter(Boolean).join(' ') };
+  // Per-client approve mode: client ka apna 'auto'/'manual' set hai to wahi, warna global setting
+  const clientFor = (c) => (c && c.approveMode ? c.approveMode === 'auto' : S.autoApprove);
   if (!v) {
     // "Not our invite" — kis client ke channel me aaya, chat.id se match
     const cid = Object.keys(db.clients).find((id) => String(db.clients[id].chatId) === String(req.chat.id));
     if (cid) (db.otherJoins ||= {})[cid] = (db.otherJoins[cid] || 0) + 1;
-    if (S.autoApprove) { try { await tg('approveChatJoinRequest', { chat_id: req.chat.id, user_id: u.id }); } catch {} }
+    if (clientFor(cid && db.clients[cid])) { try { await tg('approveChatJoinRequest', { chat_id: req.chat.id, user_id: u.id }); } catch {} }
     save(); return;
   }
   v.requestAt = v.requestAt || Date.now();
   (db.pending ||= {})[String(u.id)] = { vid, chat: req.user_chat_id || u.id };
+  const autoApp = clientFor(db.clients[v.clientId]);
   // Bot auto-approve ON ho to turant approve (manual ho to admin baad me Telegram se karega)
-  if (S.autoApprove) {
+  if (autoApp) {
     try { await tg('approveChatJoinRequest', { chat_id: req.chat.id, user_id: u.id }); v.approvedBy = 'bot'; } catch (e) { console.error('approve:', e.message); }
     if (S.welcome) tg('sendMessage', { chat_id: req.user_chat_id || u.id, text: S.welcome }).catch(() => {});
   }
@@ -323,7 +326,7 @@ async function sendMetaEvent(v, client, attempt = 1) {
 }
 
 // ---------- stats (dashboard shape) ----------
-function emptyAgg() { const bySource = {}; for (const s of SOURCES) bySource[s] = { real: 0, fake: 0 }; return { total: 0, real: 0, fake: 0, bySource, byDay: {}, recent: [] }; }
+function emptyAgg() { const bySource = {}; for (const s of SOURCES) bySource[s] = { real: 0, fake: 0 }; return { total: 0, real: 0, fake: 0, capiSent: 0, capiErr: 0, lastCapiErr: '', bySource, byDay: {}, recent: [] }; }
 function aggFor(clientId) {
   const a = emptyAgg();
   const list = Object.values(db.visitors).filter((v) => v.clientId === clientId);
@@ -333,6 +336,7 @@ function aggFor(clientId) {
     const isBot = !v.joinedAt && (v.bot || v.suspicious); // filtered bot/suspicious
     if (v.clickedAt || v.joinedAt) a.total++;    // total = join-button clicks
     if (isReal) { a.real++; a.bySource[src].real++; }
+    if (v.meta === 'sent') a.capiSent++; else if (v.meta && String(v.meta).startsWith('error')) { a.capiErr++; a.lastCapiErr = String(v.meta); }
     if (isBot) { a.fake++; a.bySource[src].fake++; }
     const day = new Date(v.joinedAt || v.createdAt).toISOString().slice(0, 10);
     if (isReal || isBot) { (a.byDay[day] ||= { real: 0, fake: 0 }); if (isReal) a.byDay[day].real++; if (isBot) a.byDay[day].fake++; }
@@ -528,6 +532,7 @@ const server = http.createServer(async (req, res) => {
           metaTestCode: String(b.metaTestCode || '').trim(), metaEvent: String(b.metaEvent || 'Lead').trim() || 'Lead',
           tgChannel: String(b.tgChannel || '').trim(), chatId: prev.chatId, channelTitle: prev.channelTitle, photoFileId: prev.photoFileId,
           dpUrl: String(b.dpUrl || '').trim(), landingTitle: String(b.landingTitle || '').trim(),
+          approveMode: (b.approveMode === 'auto' || b.approveMode === 'manual') ? b.approveMode : '',
           created: prev.created || Date.now(), updated: Date.now() };
         // bot ko channel me verify karo (agar token + channel diya hai)
         let verify = null;
@@ -542,7 +547,11 @@ const server = http.createServer(async (req, res) => {
       if (!okKey(url)) return json(res, 401, { error: 'unauthorized' });
       const cid = url.searchParams.get('clientId');
       if (cid) { if (!db.clients[cid]) return json(res, 400, { error: 'unknown client' }); return json(res, 200, { clientId: cid, client: db.clients[cid], agg: aggFor(cid), rich: richStats(cid) }); }
-      const out = {}; for (const id of Object.keys(db.clients)) { const a = aggFor(id); out[id] = { name: db.clients[id].name, total: a.total, real: a.real, fake: a.fake }; }
+      const out = {}; for (const id of Object.keys(db.clients)) { const a = aggFor(id); const c = db.clients[id];
+        const hasToken = !!(c.pixel && c.pixel.length >= 6 && c.metaToken && c.metaToken.length > 8);
+        const health = !hasToken ? 'off' : (a.capiErr > 0 && a.capiSent === 0 ? 'error' : (a.capiErr > 0 ? 'warn' : 'ok'));
+        out[id] = { name: c.name, total: a.total, real: a.real, fake: a.fake, capiSent: a.capiSent, capiErr: a.capiErr, lastCapiErr: a.lastCapiErr, health };
+      }
       return json(res, 200, { clients: out, bot: BOT, demo: DEMO, rich: richStats(null) });
     }
     if (p === '/api/subscribers') {
@@ -550,6 +559,24 @@ const server = http.createServer(async (req, res) => {
       const cid = url.searchParams.get('clientId');
       if (cid && !db.clients[cid]) return json(res, 400, { error: 'unknown client' });
       return json(res, 200, { subscribers: subscriberList(cid || null) });
+    }
+    // Subscribers ko CSV (Excel) me download karo
+    if (p === '/api/subscribers.csv') {
+      if (!okKey(url)) return json(res, 401, { error: 'unauthorized' });
+      const cid = url.searchParams.get('clientId');
+      if (cid && !db.clients[cid]) return json(res, 400, { error: 'unknown client' });
+      const rows = subscriberList(cid || null);
+      const q = (s) => `"${String(s == null ? '' : s).replace(/"/g, '""')}"`;
+      const head = ['Username', 'Name', 'Source', 'From Ad', 'Joined', 'Left', 'In Channel', 'Stay (min)', 'Approved By', 'Meta'];
+      const lines = [head.join(',')];
+      for (const r of rows) {
+        lines.push([q(r.username), q(r.name), q(r.source), q(r.fromAd ? 'yes' : 'no'),
+          q(r.joinedAt ? new Date(r.joinedAt).toISOString() : ''), q(r.leftAt ? new Date(r.leftAt).toISOString() : ''),
+          q(r.inChannel ? 'yes' : 'no'), q(r.stayMin), q(r.approvedBy), q(r.meta)].join(','));
+      }
+      const csv = '﻿' + lines.join('\r\n'); // BOM taaki Excel me Hindi/emoji sahi dikhe
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="subscribers-${cid || 'all'}.csv"`, 'Cache-Control': 'no-store' });
+      return res.end(csv);
     }
     if (p === '/api/channels') {
       if (!okKey(url)) return json(res, 401, { error: 'unauthorized' });

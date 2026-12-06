@@ -393,6 +393,15 @@ tr:last-child td{border-bottom:0}
       <div class="hint"><b>Subscribe + Lead</b> chuno to har join par dono event Meta ko jaayenge — phir aap <b>Sales</b> campaign (Subscribe pe) ya <b>Leads</b> campaign (Lead pe), dono chala sakte ho. Ad ke "Conversion event" me wahi event chuno jo campaign ke hisaab se ho.</div>
     </div>
     <div style="margin-top:16px">
+      <label class="lbl">Join request approve</label>
+      <select class="field" id="fApprove">
+        <option value="">Default (Settings wala)</option>
+        <option value="manual">Manual — main khud approve karunga</option>
+        <option value="auto">Auto — bot turant approve kare</option>
+      </select>
+      <div class="hint">Is client ke liye alag se chuno. <b>Manual</b> = aap Telegram me khud approve karoge. <b>Auto</b> = bot turant approve karega (channel fast bharega).</div>
+    </div>
+    <div style="margin-top:16px">
       <label class="lbl">Test Event Code <span style="color:var(--dim)">(optional)</span></label>
       <input class="field" id="fTest" placeholder="TEST12345 — testing ke liye">
       <div class="hint">Testing ke time daalo, Events Manager → Test Events me live dikhega. Live par khali kar do.</div>
@@ -556,28 +565,38 @@ tr:last-child td{border-bottom:0}
     const ids=Object.keys(clients);
     if(!ids.length){ $('clientList').innerHTML=emptyBox('No clients yet','Click “+ Add client” to create your first one.'); return; }
     $('clientList').innerHTML='<div class="clist">'+ids.map(id=>{
-      const c=clients[id], s=stats[id]||{total:0,real:0,fake:0};
+      const c=clients[id], s=stats[id]||{total:0,real:0,fake:0,health:'off',capiErr:0,lastCapiErr:''};
       const base=`${origin}/${id}`;
-      const capi=c.pixel && c.pixel.length>=6 && c.metaToken && c.metaToken.length>8;
+      const health=s.health||(c.pixel&&c.metaToken?'ok':'off');
+      const hMap={ok:['on','CAPI ✓'],warn:['warn','CAPI ⚠'],error:['off','CAPI ✕ error'],off:['off','CAPI off']};
+      const [hCls,hTxt]=hMap[health]||hMap.off;
       const chan=c.channelTitle?`📢 ${esc(c.channelTitle)} ✓`:(c.tgChannel?`📢 ${esc(c.tgChannel)}`:'📢 no channel');
+      const appTxt=c.approveMode==='auto'?'• Auto-approve':(c.approveMode==='manual'?'• Manual approve':'');
+      let warn='';
+      if(health==='error') warn=`<div style="margin-top:8px;padding:8px 11px;border-radius:9px;background:rgba(255,90,90,.12);border:1px solid rgba(255,90,90,.35);font-size:12.5px;color:#ffb3b3">⚠ Meta ko event <b>nahi</b> ja raha. Pixel/Token galat ya expire ho sakta hai. Error: ${esc((s.lastCapiErr||'').slice(0,80))}</div>`;
+      else if(health==='warn') warn=`<div style="margin-top:8px;padding:8px 11px;border-radius:9px;background:rgba(240,180,40,.12);border:1px solid rgba(240,180,40,.35);font-size:12.5px;color:#ffd98a">⚠ Kuch events me error aaya (${num(s.capiErr)}). Pixel/Token check karo.</div>`;
+      else if(health==='off') warn=`<div style="margin-top:8px;padding:8px 11px;border-radius:9px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);font-size:12.5px;color:var(--dim)">ℹ Pixel/Token nahi daala — Meta ko event nahi jayega. Edit me daalo.</div>`;
       return `<div class="ccard">
         <div class="top"><div class="avatar" style="background:${avColor(id)}">${initials(c.name||id)}</div>
-          <div><div class="nm">${esc(c.name||id)}</div><div class="id">${id} · ${chan}</div></div>
-          <span class="pill ${capi?'on':'off'}">${capi?'CAPI ✓':'CAPI off'}</span></div>
+          <div><div class="nm">${esc(c.name||id)}</div><div class="id">${id} · ${chan} ${appTxt}</div></div>
+          <span class="pill ${hCls}">${hTxt}</span></div>
         <div class="mini">
           <div><span>Real</span><b style="color:var(--good)">${num(s.real)}</b></div>
           <div><span>Fake</span><b style="color:var(--bad)">${num(s.fake)}</b></div>
           <div><span>Total</span><b>${num(s.total)}</b></div></div>
+        ${warn}
         <div class="urlrow"><code title="${base}">${base}</code>
           <button class="ibtn meta" data-copy="${base}" title="Short link — Meta ad me yahi daalo. Source ke liye URL parameters me utm_source={{site_source_name}} daalo.">📋 Copy short link</button>
           <button class="ibtn ig" data-copy="${base}?utm_source=instagram" title="Test/manual IG link">IG</button>
           <button class="ibtn fb" data-copy="${base}?utm_source=facebook" title="Test/manual FB link">FB</button></div>
         <div class="acts">
           <button data-view="${id}">📊 Analytics</button>
+          <button data-csv="${id}" title="Subscribers CSV (Excel) download">⬇ CSV</button>
           <button data-edit="${id}">✏️ Edit</button>
           <button class="del" data-del="${id}">🗑</button></div></div>`;
     }).join('')+'</div>';
     const CL=clients;
+    $('clientList').querySelectorAll('[data-csv]').forEach(b=>b.onclick=()=>{ try{ window.open('/api/subscribers.csv?clientId='+encodeURIComponent(b.dataset.csv)+'&key='+encodeURIComponent(KEY),'_blank'); }catch(e){ toast('Download failed',true); } });
     $('clientList').querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>copy(b.dataset.copy));
     $('clientList').querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>openDetail(b.dataset.view));
     $('clientList').querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>openEdit(b.dataset.edit,CL[b.dataset.edit]));
@@ -598,6 +617,7 @@ tr:last-child td{border-bottom:0}
     $('fName').value=c?.name||''; $('fChannel').value=c?.tgChannel||''; $('fPixel').value=c?.pixel||'';
     $('fToken').value=c?.metaToken||''; $('fTest').value=c?.metaTestCode||''; $('fEvent').value=c?.metaEvent||'Lead';
     $('fLandingTitle').value=c?.landingTitle||''; $('fDp').value=c?.dpUrl||'';
+    $('fApprove').value=c?.approveMode||'';
     fillChannels(c?.tgChannel||'');
     $('editOv').classList.add('show'); setTimeout(()=>$('fName').focus(),50); }
   $('fChannelSelect').onchange=()=>{ const v=$('fChannelSelect').value; if(v&&v!=='__manual') $('fChannel').value=v; if(v==='__manual'){ $('fChannel').focus(); } };
@@ -608,7 +628,7 @@ tr:last-child td{border-bottom:0}
     const name=$('fName').value.trim(); if(!name){ toast('Client name zaroori hai',true); return; }
     const body={name,pixel:$('fPixel').value.trim(),metaToken:$('fToken').value.trim(),
       tgChannel:$('fChannel').value.trim(),metaTestCode:$('fTest').value.trim(),metaEvent:$('fEvent').value,
-      landingTitle:$('fLandingTitle').value.trim(),dpUrl:$('fDp').value.trim()}; if(editingId) body.id=editingId;
+      landingTitle:$('fLandingTitle').value.trim(),dpUrl:$('fDp').value.trim(),approveMode:$('fApprove').value}; if(editingId) body.id=editingId;
     $('editSave').disabled=true; $('editSave').textContent='Saving…';
     try{ const res=await api('/api/clients',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
       const out=await res.json().catch(()=>({}));
