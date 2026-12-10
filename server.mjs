@@ -708,7 +708,7 @@ const server = http.createServer(async (req, res) => {
         const health = !hasToken ? 'off' : (a.capiErr > 0 && a.capiSent === 0 ? 'error' : (a.capiErr > 0 ? 'warn' : 'ok'));
         out[id] = { name: c.name, total: a.total, real: a.real, fake: a.fake, capiSent: a.capiSent, capiErr: a.capiErr, lastCapiErr: a.lastCapiErr, health };
       }
-      return json(res, 200, { clients: out, bot: BOT, demo: DEMO, rich: richStats(null) });
+      return json(res, 200, { clients: out, bot: BOT, demo: DEMO, master: !IS_BUYER_COPY, rich: richStats(null) });
     }
     if (p === '/api/subscribers') {
       if (!okKey(url)) return json(res, 401, { error: 'unauthorized' });

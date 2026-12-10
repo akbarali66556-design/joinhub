@@ -264,6 +264,7 @@ tr:last-child td{border-bottom:0}
     <button class="nav" data-tab="capi"><span class="ic">📡</span> CAPI</button>
     <button class="nav" data-tab="quality"><span class="ic">🛡️</span> Quality</button>
     <button class="nav" data-tab="master"><span class="ic">🗂️</span> Master</button>
+    <button class="nav" id="navLicense" style="display:none"><span class="ic">🔑</span> License</button>
     <div class="spacer"></div>
     <button class="nav" data-tab="settings"><span class="ic">⚙️</span> Settings</button>
     <button class="logout" id="logout">⎋ Sign out</button>
@@ -473,6 +474,8 @@ tr:last-child td{border-bottom:0}
     else loadSection(t);
   });
   document.querySelectorAll('[data-reload]').forEach(b=>b.onclick=()=>loadSection(b.dataset.reload));
+  // License button -> opens the license manager page (keys buyers ko dene ke liye)
+  { const lb=$('navLicense'); if(lb) lb.onclick=()=>window.open('/licenses?key='+encodeURIComponent(KEY),'_blank'); }
 
   // ---------- settings ----------
   let setAutoVal=true;
@@ -531,6 +534,7 @@ tr:last-child td{border-bottom:0}
   async function loadOverview(){
     let data; try{ data=await (await api('/api/stats')).json(); }catch(e){ if(e.unauth) return location.reload(); return; }
     const clients=data.clients||{};
+    { const lb=$('navLicense'); if(lb) lb.style.display = data.master ? '' : 'none'; }  // License button sirf master (seller) pe
     const bb=$('botBanner');
     if(data.demo) bb.innerHTML='<div style="background:rgba(240,180,90,.12);border:1px solid rgba(240,180,90,.35);color:#f0b45a;padding:12px 16px;border-radius:12px;margin-bottom:18px;font-size:13.5px">⚠ <b>DEMO mode</b> — TELEGRAM_BOT_TOKEN set nahi hai. Join simulate hota hai; real Telegram verify ke liye token daalo.</div>';
     else if(data.bot&&data.bot.ok) bb.innerHTML='<div style="background:rgba(46,199,154,.12);border:1px solid rgba(46,199,154,.3);color:#2ec79a;padding:12px 16px;border-radius:12px;margin-bottom:18px;font-size:13.5px">✓ Telegram bot connected: <b>@'+esc(data.bot.username||'')+'</b></div>';
