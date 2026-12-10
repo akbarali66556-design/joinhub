@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import os from 'node:os';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 loadEnv(path.join(__dirname, '.env'));
@@ -28,6 +29,20 @@ const CFG = {
   autoRedirectSec: Number(process.env.AUTO_REDIRECT_SEC ?? 3), // landing khulne ke itne sec baad channel apne aap khul jaye (0 = off)
 };
 const DEMO = !CFG.tgToken;
+
+// ---------- Licensing (resale lock + remote kill-switch) ----------
+// NOTE: Ye do BAKED constants sirf "buyer build" me true/URL set hote hain (phir file obfuscate ki jaati hai).
+// Aapka apna master (kingadds.tech) in dono ko default (false / '') rakhta hai -> is par kabhi lock nahi lagta,
+// aur yahi instance license authority (keys manage) ban jaata hai. ENV sirf license ON kar sakta hai, OFF nahi.
+const BAKED_REQUIRE_LICENSE = false;         // buyer build me: true
+const BAKED_LICENSE_SERVER  = '';            // buyer build me: 'https://kingadds.tech'
+const REQUIRE_LICENSE = BAKED_REQUIRE_LICENSE || process.env.REQUIRE_LICENSE === 'true';
+const LICENSE_SERVER  = (BAKED_LICENSE_SERVER || process.env.LICENSE_SERVER || '').replace(/\/$/, '');
+const LICENSE_KEY     = (process.env.LICENSE_KEY || '').trim();
+const IS_BUYER_COPY   = REQUIRE_LICENSE && !!LICENSE_SERVER;  // ye copy license-check karegi
+const LIC_GRACE_MS    = 7 * 24 * 3600e3;     // license server down ho to last-OK ke baad itni der chalti rahe
+const LIC_BOOT_GRACE  = 24 * 3600e3;         // pehli baar kabhi connect na hua ho to itni der chhoot
+
 const ROOT = __dirname;                      // sab files flat root me (landing1..6.html, dashboard.html)
 const DATA_DIR = path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -51,22 +66,125 @@ function loadEnv(file) {
 }
 
 // ---------- tiny JSON database ----------
-let db = { clients: {}, visitors: {}, variantShown: {}, tgOffset: 0, tgUsers: {}, channels: {}, settings: {}, pending: {}, otherJoins: {} };
+let db = { clients: {}, visitors: {}, variantShown: {}, tgOffset: 0, tgUsers: {}, channels: {}, settings: {}, pending: {}, otherJoins: {}, licenses: {} };
 try { if (fs.existsSync(DB_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) }; } catch (e) { console.error('db read failed', e.message); }
-let saveTimer = null;
+let saveTimer = null, lastRemote = 0, remotePending = false;
+const REMOTE_MIN_MS = 20000; // Upstash bandwidth bachane ke liye: remote save zyada se zyada har 20s me ek baar
+function flushRemote() { lastRemote = Date.now(); remotePending = false; saveDbRemote(); }
 function save() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
     try { fs.mkdirSync(DATA_DIR, { recursive: true }); const tmp = DB_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(db)); fs.renameSync(tmp, DB_FILE); } catch (e) {}
-    if (useUpstash) saveDbRemote();
-  }, 400);
+    if (useUpstash) {
+      const elapsed = Date.now() - lastRemote;
+      if (elapsed >= REMOTE_MIN_MS) flushRemote();
+      else if (!remotePending) { remotePending = true; setTimeout(flushRemote, REMOTE_MIN_MS - elapsed); }
+    }
+  }, 1000);
 }
 setInterval(() => {
   const cutoff = Date.now() - 30 * 864e5;
   for (const [id, v] of Object.entries(db.visitors)) if (!v.joinedAt && v.createdAt < cutoff) delete db.visitors[id];
   save();
 }, 6 * 3600e3).unref();
+
+// ---------- license client (buyer copies) ----------
+const LIC_FILE = path.join(DATA_DIR, 'license.json');
+let LIC = { locked: false, reason: '', lastOkAt: 0, firstAt: Date.now() };
+try { if (fs.existsSync(LIC_FILE)) LIC = { ...LIC, ...JSON.parse(fs.readFileSync(LIC_FILE, 'utf8')) }; } catch {}
+function saveLic() { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(LIC_FILE, JSON.stringify(LIC)); } catch {} }
+function myHost() { return (CFG.publicUrl || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase() || os.hostname().toLowerCase(); }
+async function licenseCheck() {
+  if (!IS_BUYER_COPY) return;
+  try {
+    const r = await fetch(LICENSE_SERVER + '/api/license/check', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: LICENSE_KEY, host: myHost() }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (j && j.ok) { LIC.locked = false; LIC.reason = ''; LIC.lastOkAt = Date.now(); }
+    else { LIC.locked = true; LIC.reason = (j && j.reason) || 'License invalid'; }
+  } catch (e) {
+    // server se baat nahi ho pa rahi -> grace period ke andar chalne do, warna lock
+    const base = LIC.lastOkAt || LIC.firstAt || Date.now();
+    const grace = LIC.lastOkAt ? LIC_GRACE_MS : LIC_BOOT_GRACE;
+    if (Date.now() - base > grace) { LIC.locked = true; LIC.reason = 'License server se connect nahi ho pa raha'; }
+  }
+  saveLic();
+}
+function lockedPage() {
+  return `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><body style="font:16px system-ui;max-width:460px;margin:60px auto;padding:0 20px;text-align:center;color:#222">
+    <div style="font-size:52px">🔒</div><h2>Software locked</h2>
+    <p>Ye software abhi active nahi hai.${LIC.reason ? '<br><small style="color:#999">' + esc(LIC.reason) + '</small>' : ''}</p>
+    <p>Kripya apne provider se sampark karein.</p></body>`;
+}
+function genLicenseKey() {
+  const seg = () => crypto.randomBytes(3).toString('hex').toUpperCase().slice(0, 4);
+  let k; do { k = `KING-${seg()}-${seg()}`; } while (db.licenses && db.licenses[k]);
+  return k;
+}
+function licenseAdminPage() {
+  return `<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Licenses — JoinHub</title>
+<style>
+body{font:15px system-ui;margin:0;background:#0f1220;color:#e8eaf3}
+.wrap{max-width:940px;margin:0 auto;padding:22px}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#8b90a7;margin:0 0 18px;font-size:13px}
+.bar{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap}
+input,button{font:14px system-ui;border-radius:9px;border:1px solid #2a2f45;background:#171b2e;color:#e8eaf3;padding:9px 12px}
+button{cursor:pointer;background:#6366f1;border-color:#6366f1;font-weight:600}
+button.sec{background:#171b2e;color:#c7cbe0}button.danger{background:#7f1d1d;border-color:#7f1d1d}button.warn{background:#92400e;border-color:#92400e}
+table{width:100%;border-collapse:collapse;background:#141828;border-radius:12px;overflow:hidden}
+th,td{padding:11px 12px;text-align:left;border-bottom:1px solid #222842;font-size:13px;vertical-align:middle}
+th{color:#8b90a7;font-weight:600}tr:last-child td{border-bottom:0}
+.k{font-family:ui-monospace,monospace;font-weight:700}
+.pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:700}
+.on{background:#064e3b;color:#6ee7b7}.off{background:#450a0a;color:#fca5a5}
+.muted{color:#6b7190;font-size:12px}
+</style></head><body><div class=wrap>
+<h1>🔑 License Manager</h1>
+<p class=sub>Buyer copies yahan check-in karti hain. <b>Lock</b> = us buyer ka software 15 min ke andar band. Key ek hi domain se bandh hoti hai (resale rukta hai).</p>
+<div class=bar>
+  <input id=note placeholder="Buyer ka naam (optional)" style="flex:1;min-width:200px">
+  <button onclick=addKey()>+ New license key</button>
+  <button class=sec onclick=load()>&#8635; Refresh</button>
+</div>
+<table><thead><tr><th>Key</th><th>Status</th><th>Buyer</th><th>Domain (bound)</th><th>Last seen</th><th>Actions</th></tr></thead><tbody id=tb></tbody></table>
+<p class=muted id=msg></p>
+<script>
+var KEY=new URLSearchParams(location.search).get('key')||'';
+function api(opt){return fetch('/api/license?key='+encodeURIComponent(KEY),opt).then(function(r){return r.json()})}
+function msg(t){document.getElementById('msg').textContent=t}
+function fmt(t){return t?new Date(t).toLocaleString():'—'}
+function btn(t,cls,fn){var b=document.createElement('button');b.textContent=t;b.className=cls;b.style.marginRight='6px';b.style.padding='6px 10px';b.onclick=fn;return b}
+function load(){api({}).then(function(d){
+  if(d.error){msg('Galat key. URL me ?key=<ADMIN_PASSWORD> lagao.');return}
+  var L=d.licenses||{},tb=document.getElementById('tb');tb.innerHTML='';
+  var keys=Object.keys(L);
+  if(!keys.length){tb.innerHTML='<tr><td colspan=6 class=muted>Abhi koi key nahi. Upar "New license key" se banao.</td></tr>';return}
+  keys.sort(function(a,b){return (L[b].created||0)-(L[a].created||0)});
+  keys.forEach(function(k){var c=L[k];var tr=document.createElement('tr');
+    tr.innerHTML='<td class=k>'+k+'</td>'+
+    '<td><span class="pill '+(c.active?'on':'off')+'">'+(c.active?'ACTIVE':'LOCKED')+'</span></td>'+
+    '<td>'+(c.note||'—')+'</td>'+
+    '<td class=muted>'+(c.boundHost||'—')+'</td>'+
+    '<td class=muted>'+fmt(c.lastSeen)+'</td><td></td>';
+    var td=tr.lastChild;
+    td.appendChild(btn(c.active?'Lock':'Unlock',c.active?'warn':'',function(){act(c.active?'lock':'unlock',k)}));
+    td.appendChild(btn('Unbind','sec',function(){act('unbind',k)}));
+    td.appendChild(btn('Delete','danger',function(){if(confirm('Delete '+k+'?'))act('delete',k)}));
+    tb.appendChild(tr);
+  });
+})}
+function addKey(){var n=document.getElementById('note').value;
+  api({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',note:n})}).then(function(d){
+    if(d.key){document.getElementById('note').value='';msg('Nayi key bani: '+d.key+' — buyer ko ye do.');load()}else msg(d.error||'error')})}
+function act(a,k){api({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:a,key:k})}).then(function(d){
+  if(d.ok){msg('Done: '+a+' '+k);load()}else msg(d.error||'error')})}
+if(!KEY){msg('URL me ?key=<ADMIN_PASSWORD> lagao.')}else load();
+</script></div></body></html>`;
+}
+if (IS_BUYER_COPY) setInterval(licenseCheck, 15 * 60e3).unref();
 
 // ---------- helpers ----------
 const BOT_UA = /bot|crawl|spider|slurp|facebookexternalhit|facebookcatalog|meta-externalagent|preview|headless|phantom|selenium|puppeteer|playwright|python|curl|wget|axios|node-fetch|go-http|okhttp|java\/|libwww|httpclient/i;
@@ -220,6 +338,7 @@ async function pollTelegram() {
   if (DEMO) return;
   try { await tg('deleteWebhook'); } catch {}
   for (;;) {
+    if (IS_BUYER_COPY && LIC.locked) { await new Promise((r) => setTimeout(r, 60000)); continue; }
     try {
       const updates = await tg('getUpdates', { offset: db.tgOffset, timeout: 25, allowed_updates: ['chat_join_request', 'chat_member', 'my_chat_member'] });
       for (const u of updates) { db.tgOffset = u.update_id + 1; if (u.chat_join_request) await onJoinRequest(u.chat_join_request); if (u.chat_member) onMemberChange(u.chat_member); if (u.my_chat_member) onMyChatMember(u.my_chat_member); }
@@ -432,9 +551,14 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   try {
+    // ----- license lock (sirf buyer copy par) -----
+    if (IS_BUYER_COPY && LIC.locked) {
+      if (p.startsWith('/api/')) return json(res, 403, { error: 'license locked', reason: LIC.reason });
+      return send(res, 403, lockedPage());
+    }
     // ----- landing (short link /<clientId> ya /?c=<clientId>) -----
     const seg = p.slice(1);
-    const RESERVED = new Set(['go', 'dp', 'join', 'seen', 'favicon.ico', 'robots.txt', 'dashboard.html', 'api']);
+    const RESERVED = new Set(['go', 'dp', 'join', 'seen', 'favicon.ico', 'robots.txt', 'dashboard.html', 'licenses', 'api']);
     const pathCid = (req.method === 'GET' && !RESERVED.has(seg) && /^[a-z0-9_-]{1,24}$/i.test(seg) && db.clients[seg]) ? seg : null;
     if (req.method === 'GET' && (p === '/' || p === '/go' || pathCid)) {
       const cid = pathCid || url.searchParams.get('c');
@@ -597,6 +721,47 @@ const server = http.createServer(async (req, res) => {
       return json(res, 405, { error: 'method not allowed' });
     }
 
+    // ----- Licensing: buyer copies yahan check-in karti hain (public) -----
+    if (p === '/api/license/check' && req.method === 'POST') {
+      let b; try { b = JSON.parse(await readBody(req)); } catch { return json(res, 400, { ok: false, reason: 'bad json' }); }
+      const key = String(b.key || '').trim(); const host = String(b.host || '').trim().toLowerCase();
+      db.licenses ||= {};
+      const lic = db.licenses[key];
+      if (!lic) return json(res, 200, { ok: false, reason: 'Invalid license key' });
+      if (!lic.active) return json(res, 200, { ok: false, reason: 'License locked' });
+      if (lic.boundHost && host && lic.boundHost !== host) return json(res, 200, { ok: false, reason: 'Key kisi aur domain par use ho rahi hai' });
+      if (!lic.boundHost && host) lic.boundHost = host;   // pehli baar jis domain se aaye, usi se bandh
+      lic.lastSeen = Date.now(); lic.lastHost = host || lic.lastHost || ''; save();
+      return json(res, 200, { ok: true });
+    }
+    // ----- Licensing admin API (aapke liye, admin key chahiye) -----
+    if (p === '/api/license') {
+      if (!okKey(url)) return json(res, 401, { error: 'unauthorized' });
+      db.licenses ||= {};
+      if (req.method === 'GET') return json(res, 200, { licenses: db.licenses });
+      if (req.method === 'POST') {
+        let b; try { b = JSON.parse(await readBody(req)); } catch { return json(res, 400, { error: 'bad json' }); }
+        const action = b.action;
+        if (action === 'add') {
+          const key = genLicenseKey();
+          db.licenses[key] = { active: true, note: String(b.note || '').trim(), boundHost: '', created: Date.now(), lastSeen: 0, lastHost: '' };
+          save(); return json(res, 200, { ok: true, key });
+        }
+        const key = String(b.key || '').trim(); const lic = db.licenses[key];
+        if (!lic) return json(res, 404, { error: 'unknown key' });
+        if (action === 'lock') lic.active = false;
+        else if (action === 'unlock') lic.active = true;
+        else if (action === 'unbind') lic.boundHost = '';
+        else if (action === 'note') lic.note = String(b.note || '').trim();
+        else if (action === 'delete') { delete db.licenses[key]; save(); return json(res, 200, { ok: true }); }
+        else return json(res, 400, { error: 'bad action' });
+        save(); return json(res, 200, { ok: true, license: lic });
+      }
+      return json(res, 405, { error: 'method not allowed' });
+    }
+    // ----- Licensing admin page -----
+    if (p === '/licenses' && req.method === 'GET') return send(res, 200, licenseAdminPage());
+
     // ----- static (sirf dashboard.html — baaki files kabhi serve nahi) -----
     if (req.method === 'GET') {
       if (p === '/admin') return send(res, 302, '', { Location: '/dashboard.html' });
@@ -609,6 +774,7 @@ const server = http.createServer(async (req, res) => {
 
 async function boot() {
   if (useUpstash) await loadDbRemote();
+  if (IS_BUYER_COPY) await licenseCheck();
   server.listen(CFG.port, onListen);
 }
 async function onListen() {
@@ -616,7 +782,8 @@ async function onListen() {
   console.log(`  Dashboard : ${CFG.publicUrl || 'http://localhost:' + CFG.port}/dashboard.html   (key: ${CFG.adminKey})`);
   console.log(`  Landing   : /<clientId>  (short)  ya  /?c=<clientId>`);
   console.log(`  Designs   : ${variants().join(', ') || '(koi nahi)'}`);
-  console.log(`  Storage   : ${useUpstash ? 'Upstash (permanent) ✓' : 'local file (Render par reset ho sakta hai)'}`);
+  console.log(`  Storage   : ${useUpstash ? 'Upstash (permanent) ✓' : 'local file (data/db.json)'}`);
+  console.log(`  License   : ${IS_BUYER_COPY ? `BUYER copy (server: ${LICENSE_SERVER}) ${LIC.locked ? '🔒 LOCKED' : '✓ active'}` : 'MASTER (authority, no self-lock)'}`);
   if (DEMO) console.log('  ⚠ DEMO mode: .env me TELEGRAM_BOT_TOKEN daalo for real joins.');
   await checkBot();
   console.log(`  Telegram  : ${BOT.message}\n`);
