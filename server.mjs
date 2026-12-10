@@ -95,6 +95,19 @@ let LIC = { locked: false, reason: '', lastOkAt: 0, firstAt: Date.now() };
 try { if (fs.existsSync(LIC_FILE)) LIC = { ...LIC, ...JSON.parse(fs.readFileSync(LIC_FILE, 'utf8')) }; } catch {}
 function saveLic() { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(LIC_FILE, JSON.stringify(LIC)); } catch {} }
 function myHost() { return (CFG.publicUrl || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase() || os.hostname().toLowerCase(); }
+// Remote config (seller kingadds.tech se per-buyer control bhejta hai): branding, settings, custom landings
+const REMOTE_FILE = path.join(DATA_DIR, 'remote.json');
+let REMOTE = {};
+try { if (fs.existsSync(REMOTE_FILE)) REMOTE = JSON.parse(fs.readFileSync(REMOTE_FILE, 'utf8')) || {}; } catch {}
+function saveRemote() { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(REMOTE_FILE, JSON.stringify(REMOTE)); } catch {} }
+// Agency branding: remote override > env/default
+function brand() {
+  return {
+    name: (REMOTE.agencyName || CFG.agencyName),
+    brand: (REMOTE.agencyBrand || CFG.agencyBrand),
+    tg: (REMOTE.agencyTg || CFG.agencyTg),
+  };
+}
 async function licenseCheck() {
   if (!IS_BUYER_COPY) return;
   try {
@@ -103,7 +116,10 @@ async function licenseCheck() {
       body: JSON.stringify({ key: LICENSE_KEY, host: myHost() }),
     });
     const j = await r.json().catch(() => ({}));
-    if (j && j.ok) { LIC.locked = false; LIC.reason = ''; LIC.lastOkAt = Date.now(); }
+    if (j && j.ok) {
+      LIC.locked = false; LIC.reason = ''; LIC.lastOkAt = Date.now();
+      if (j.config && typeof j.config === 'object') { REMOTE = j.config; saveRemote(); }
+    }
     else { LIC.locked = true; LIC.reason = (j && j.reason) || 'License invalid'; }
   } catch (e) {
     // server se baat nahi ho pa rahi -> grace period ke andar chalne do, warna lock
@@ -220,18 +236,26 @@ const okKey = (url) => (url.searchParams.get('key') || '') === CFG.adminKey;
 const baseUrl = (req) => CFG.publicUrl || (`${req.headers['x-forwarded-proto'] || 'http'}://${req.headers.host}`);
 // editable settings (dashboard se badalti hain, warna env/default)
 function settings() {
-  const s = db.settings || {};
+  const s = db.settings || {}; const R = REMOTE || {};
+  // priority: REMOTE (seller control) > local dashboard > env/default
+  const pick = (k, d) => (R[k] !== undefined ? R[k] : (s[k] !== undefined ? s[k] : d));
   return {
-    welcome: s.welcome !== undefined ? s.welcome : CFG.welcome,
-    autoApprove: s.autoApprove !== undefined ? s.autoApprove : CFG.autoApprove,
-    linkTtlMin: s.linkTtlMin !== undefined ? Number(s.linkTtlMin) : CFG.linkTtlMin,
-    autoRedirectSec: s.autoRedirectSec !== undefined ? Number(s.autoRedirectSec) : CFG.autoRedirectSec,
+    welcome: pick('welcome', CFG.welcome),
+    autoApprove: !!pick('autoApprove', CFG.autoApprove),
+    linkTtlMin: Number(pick('linkTtlMin', CFG.linkTtlMin)),
+    autoRedirectSec: Number(pick('autoRedirectSec', CFG.autoRedirectSec)),
   };
 }
 
 // ---------- landing rotation ----------
+// Seller ki bheji hui custom landings (remote config se): [{name, html}]
+function remoteLandings() { return Array.isArray(REMOTE.landings) ? REMOTE.landings.filter((l) => l && l.name && l.html) : []; }
 function variants() {
-  try { return fs.readdirSync(ROOT).filter((f) => /^landing\d+\.html$/.test(f)).map((f) => f.replace(/\.html$/, '')).sort(); } catch { return []; }
+  let files = [];
+  try { files = fs.readdirSync(ROOT).filter((f) => /^landing\d+\.html$/.test(f)).map((f) => f.replace(/\.html$/, '')).sort(); } catch {}
+  const rem = remoteLandings().map((l) => 'r_' + l.name);
+  if (REMOTE.useOnlyRemote && rem.length) return rem;   // seller: sirf apni remote landings dikhao
+  return [...files, ...rem];
 }
 function pickVariant(clientId) {
   const list = variants(); if (!list.length) return null;
@@ -240,7 +264,14 @@ function pickVariant(clientId) {
   return list[0];
 }
 function renderLanding(variant, vid, client, cid) {
-  let html = fs.readFileSync(path.join(ROOT, variant + '.html'), 'utf8');
+  let html;
+  if (variant && variant.startsWith('r_')) {
+    const rl = remoteLandings().find((l) => ('r_' + l.name) === variant);
+    html = (rl && rl.html) || '';
+    if (!html) { const f0 = variants().find((v) => !v.startsWith('r_')); html = f0 ? fs.readFileSync(path.join(ROOT, f0 + '.html'), 'utf8') : '<!doctype html><body>No landing</body>'; }
+  } else {
+    html = fs.readFileSync(path.join(ROOT, variant + '.html'), 'utf8');
+  }
   const joinUrl = vid ? `/join?vid=${vid}` : '#';
   const title = client?.landingTitle || client?.channelTitle || client?.name || 'हमारा Telegram चैनल';
   html = html.replaceAll('{{JOIN_URL}}', joinUrl).replaceAll('{{CHANNEL_TITLE}}', esc(title));
@@ -260,9 +291,10 @@ var rs=${redirSec};
 if(rs>0){setTimeout(function(){if(gone)return;gone=true;try{location.href=${JSON.stringify(joinUrl)}}catch(e){}},rs*1000);}
 var jb=document.querySelector('a[href=${JSON.stringify(joinUrl)}]');if(jb){jb.addEventListener('click',function(){gone=true;});}
 })();</script>` : '';
-  // ---- Agency branding footer (sab 10 designs pe apne aap) ----
-  const agTg = (CFG.agencyTg && /^https:\/\/[^'"()\s<>]+$/i.test(CFG.agencyTg)) ? CFG.agencyTg : '';
-  const ini = esc((CFG.agencyBrand || 'K').trim()[0] || 'K');
+  // ---- Agency branding footer (sab designs pe apne aap; remote config se override ho sakta hai) ----
+  const AG = brand();
+  const agTg = (AG.tg && /^https:\/\/[^'"()\s<>]+$/i.test(AG.tg)) ? AG.tg : '';
+  const ini = esc((AG.brand || 'K').trim()[0] || 'K');
   const aO = agTg ? `<a href="${agTg}" target="_blank" rel="noopener noreferrer"` : '<span';
   const aC = agTg ? '</a>' : '</span>';
   const footer = `<style>
@@ -275,9 +307,9 @@ body{flex-direction:column!important}
 .jhaf-made .jhaf-ini{width:20px;height:20px;border-radius:6px;font-size:11px}
 </style>
 <div class="jhaf">
-  ${aO} class="jhaf-badge"><span class="jhaf-ini">${ini}</span>&nbsp;Ad setup by&nbsp;<b>${esc(CFG.agencyName)}</b>${aC}
+  ${aO} class="jhaf-badge"><span class="jhaf-ini">${ini}</span>&nbsp;Ad setup by&nbsp;<b>${esc(AG.name)}</b>${aC}
   <p class="jhaf-disc">18+ only. This site is not a part of the Facebook website or Meta Platforms, Inc. This site is NOT endorsed by Facebook, Instagram or Telegram in any way. FACEBOOK and INSTAGRAM are trademarks of Meta Platforms, Inc. TELEGRAM is a trademark of its owner. We cannot and do not make any guarantees about your ability to get results or earn any money. Participate responsibly.</p>
-  <div>${aO} class="jhaf-made"><span class="jhaf-ini">${ini}</span>&nbsp;Made with&nbsp;<b>${esc(CFG.agencyBrand)}</b>${aC}</div>
+  <div>${aO} class="jhaf-made"><span class="jhaf-ini">${ini}</span>&nbsp;Made with&nbsp;<b>${esc(AG.brand)}</b>${aC}</div>
 </div>`;
   return html.replace('</body>', `${footer}${pixel}${tracker}</body>`);
 }
@@ -732,7 +764,7 @@ const server = http.createServer(async (req, res) => {
       if (lic.boundHost && host && lic.boundHost !== host) return json(res, 200, { ok: false, reason: 'Key kisi aur domain par use ho rahi hai' });
       if (!lic.boundHost && host) lic.boundHost = host;   // pehli baar jis domain se aaye, usi se bandh
       lic.lastSeen = Date.now(); lic.lastHost = host || lic.lastHost || ''; save();
-      return json(res, 200, { ok: true });
+      return json(res, 200, { ok: true, config: lic.config || {} });   // per-buyer remote config
     }
     // ----- Licensing admin API (aapke liye, admin key chahiye) -----
     if (p === '/api/license') {
@@ -753,6 +785,7 @@ const server = http.createServer(async (req, res) => {
         else if (action === 'unlock') lic.active = true;
         else if (action === 'unbind') lic.boundHost = '';
         else if (action === 'note') lic.note = String(b.note || '').trim();
+        else if (action === 'config') { lic.config = Object.assign(lic.config || {}, (b.config && typeof b.config === 'object') ? b.config : {}); }
         else if (action === 'delete') { delete db.licenses[key]; save(); return json(res, 200, { ok: true }); }
         else return json(res, 400, { error: 'bad action' });
         save(); return json(res, 200, { ok: true, license: lic });
