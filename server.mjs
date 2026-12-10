@@ -795,6 +795,80 @@ const server = http.createServer(async (req, res) => {
     // ----- Licensing admin page -----
     if (p === '/licenses' && req.method === 'GET') return send(res, 200, licenseAdminPage());
 
+    // ----- Buyer auto-installer: single command se poora setup (GitHub ki zaroorat nahi) -----
+    if (p === '/install.sh' && req.method === 'GET') {
+      const sh = `#!/usr/bin/env bash
+set -e
+echo ""
+echo "==================================="
+echo "   JoinHub Auto Installer"
+echo "==================================="
+echo ""
+read -p "1) Domain (jaise joinhub.tech): " DOMAIN
+read -p "2) Telegram Bot Token: " BOT
+read -p "3) Admin Password (koi bhi banao): " ADMPASS
+read -p "4) License Key (KING-XXXX-XXXX): " LICKEY
+echo ""
+echo ">> Node + pm2 install ho raha hai..."
+apt-get update -y
+curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+apt-get install -y nodejs unzip
+npm install -g pm2
+echo ">> Software download ho raha hai..."
+mkdir -p /opt/joinhub && cd /opt/joinhub
+curl -fsSL "https://kingadds.tech/get/joinhub.zip?key=$LICKEY" -o joinhub.zip
+if ! unzip -o joinhub.zip >/dev/null 2>&1; then echo "!! Fail: License key galat ya locked ho sakti hai. Provider se sampark karein."; exit 1; fi
+rm -f joinhub.zip
+echo ">> Settings (.env) ban rahi hai..."
+cat > /opt/joinhub/.env <<EOF
+TELEGRAM_BOT_TOKEN=$BOT
+ADMIN_PASSWORD=$ADMPASS
+PORT=3000
+PUBLIC_URL=https://$DOMAIN
+LICENSE_KEY=$LICKEY
+EOF
+echo ">> Caddy (HTTPS) install ho raha hai..."
+apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+apt-get update -y && apt-get install -y caddy
+cat > /etc/caddy/Caddyfile <<EOF
+$DOMAIN {
+    reverse_proxy localhost:3000
+}
+EOF
+systemctl reload caddy || systemctl restart caddy
+echo ">> JoinHub chalu ho raha hai..."
+cd /opt/joinhub
+pm2 delete joinhub >/dev/null 2>&1 || true
+pm2 start server.mjs --name joinhub
+pm2 save
+pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true
+pm2 save
+echo ""
+echo "==================================="
+echo "   HO GAYA!"
+echo "   Dashboard: https://$DOMAIN/dashboard.html"
+echo "   Password : $ADMPASS"
+echo ""
+echo "   ZAROORI: domain ki DNS me A record banao:"
+echo "   @  ->  is VPS ka IP"
+echo "==================================="
+`;
+      res.writeHead(200, { 'Content-Type': 'text/x-shellscript; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(sh);
+    }
+    if (p === '/get/joinhub.zip' && req.method === 'GET') {
+      const key = (url.searchParams.get('key') || '').trim();
+      const lic = db.licenses[key];
+      if (!lic || lic.active === false) return json(res, 403, { error: 'invalid or locked license key' });
+      const zp = path.join(ROOT, 'JoinHub-Buyer-Copy.zip');
+      if (!fs.existsSync(zp)) return json(res, 404, { error: 'package not available' });
+      const buf = fs.readFileSync(zp);
+      res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="joinhub.zip"', 'Cache-Control': 'no-store' });
+      return res.end(buf);
+    }
+
     // ----- static (sirf dashboard.html — baaki files kabhi serve nahi) -----
     if (req.method === 'GET') {
       if (p === '/admin') return send(res, 302, '', { Location: '/dashboard.html' });
