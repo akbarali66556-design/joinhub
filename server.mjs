@@ -699,6 +699,27 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'DELETE') { const id = url.searchParams.get('id'); if (id && db.clients[id]) { delete db.clients[id]; delete db.variantShown[id]; save(); } return json(res, 200, { ok: true }); }
       return json(res, 405, { error: 'method not allowed' });
     }
+    // ----- Test event: dashboard se ek click me Meta ko test Subscribe bheje (asli join ki zaroorat nahi) -----
+    if (p === '/api/clients/test-event' && req.method === 'POST') {
+      if (!okKey(url)) return json(res, 401, { error: 'unauthorized' });
+      let b; try { b = JSON.parse(await readBody(req)); } catch { return json(res, 400, { error: 'bad json' }); }
+      const cid = String(b.id || '').trim(); const client = db.clients[cid];
+      if (!client) return json(res, 404, { error: 'client not found' });
+      if (!client.pixel || !client.metaToken) return json(res, 400, { error: 'Pehle Meta Pixel + Access Token daalo' });
+      const names = String(client.metaEvent || 'Lead').split(/[+,]/).map((s) => s.trim()).filter(Boolean); if (!names.length) names.push('Lead');
+      const eid = 'test_' + Date.now();
+      const user_data = { client_ip_address: '66.102.0.1', client_user_agent: 'Mozilla/5.0 (JoinHub Test)', external_id: [sha256(eid)] };
+      const base = { event_time: Math.floor(Date.now() / 1000), action_source: 'website', event_source_url: baseUrl(req) + '/?c=' + cid, user_data,
+        custom_data: { content_name: client.channelTitle || client.name, content_category: 'telegram_join', source: 'test' } };
+      const body = { data: names.map((name) => ({ ...base, event_name: name, event_id: eid + '_' + name.toLowerCase() })) };
+      if (client.metaTestCode) body.test_event_code = client.metaTestCode;
+      try {
+        const r = await fetch(`https://graph.facebook.com/${CFG.metaVersion}/${client.pixel}/events?access_token=${encodeURIComponent(client.metaToken)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error?.message || ('HTTP ' + r.status));
+        return json(res, 200, { ok: true, sent: names, isTest: !!client.metaTestCode, received: (j.events_received ?? null) });
+      } catch (e) { return json(res, 500, { error: String(e.message || e) }); }
+    }
     if (p === '/api/stats') {
       if (!okKey(url)) return json(res, 401, { error: 'unauthorized' });
       const cid = url.searchParams.get('clientId');

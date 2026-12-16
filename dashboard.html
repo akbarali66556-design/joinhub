@@ -597,6 +597,7 @@ tr:last-child td{border-bottom:0}
           <button data-view="${id}">📊 Analytics</button>
           <button data-csv="${id}" title="Subscribers CSV (Excel) download">⬇ CSV</button>
           <button data-edit="${id}">✏️ Edit</button>
+          <button data-test="${id}" title="Meta ko ek test event bhejo — connection check (asli join ki zaroorat nahi)">🧪 Test event</button>
           <button class="del" data-del="${id}">🗑</button></div></div>`;
     }).join('')+'</div>';
     const CL=clients;
@@ -604,6 +605,15 @@ tr:last-child td{border-bottom:0}
     $('clientList').querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>copy(b.dataset.copy));
     $('clientList').querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>openDetail(b.dataset.view));
     $('clientList').querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>openEdit(b.dataset.edit,CL[b.dataset.edit]));
+    $('clientList').querySelectorAll('[data-test]').forEach(b=>b.onclick=async()=>{
+      const old=b.textContent; b.disabled=true; b.textContent='⏳ Bhej raha...';
+      try{
+        const r=await (await api('/api/clients/test-event',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.test})})).json();
+        if(r.ok) toast(r.isTest ? ('Test event bheja ✓ ('+r.sent.join(', ')+') — Meta → Test Events me dekho') : ('Event bheja ✓ — par Test Event Code nahi hai, ye LIVE me gaya. Test Events me dekhne ke liye pehle Test Event Code daalo'), !r.isTest);
+        else toast(r.error||'Fail',true);
+      }catch(e){ toast('Fail: '+(e.message||e),true); }
+      b.disabled=false; b.textContent=old;
+    });
     $('clientList').querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>delClient(b.dataset.del,CL[b.dataset.del]));
   }
 
@@ -696,7 +706,15 @@ tr:last-child td{border-bottom:0}
   $('detailOv').onclick=e=>{ if(e.target.id==='detailOv') $('detailOv').classList.remove('show'); };
 
   // ---------- helpers ----------
-  function copy(t){ navigator.clipboard?.writeText(t).then(()=>toast('Link copied ✓')).catch(()=>toast(t)); }
+  function copy(t){
+    const done=()=>toast('Link copied ✓');
+    const fallback=()=>{ // HTTP/IP (non-HTTPS) par clipboard API nahi chalti -> textarea trick
+      try{ const ta=document.createElement('textarea'); ta.value=t; ta.setAttribute('readonly',''); ta.style.position='fixed'; ta.style.top='-9999px'; document.body.appendChild(ta); ta.focus(); ta.select(); ta.setSelectionRange(0,t.length); const ok=document.execCommand('copy'); document.body.removeChild(ta); if(ok) done(); else window.prompt('Link copy karo (Ctrl+C):',t); }
+      catch(e){ window.prompt('Link copy karo (Ctrl+C):',t); }
+    };
+    if(navigator.clipboard&&navigator.clipboard.writeText&&window.isSecureContext){ navigator.clipboard.writeText(t).then(done).catch(fallback); }
+    else fallback();
+  }
   function emptyBox(t,s){ return `<div class="empty"><div class="big">📭</div><div style="font-weight:800;color:var(--text);font-size:16px">${t}</div><div style="font-size:13.5px;margin-top:5px">${s}</div></div>`; }
 
   // ---------- boot ----------
